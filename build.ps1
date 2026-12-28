@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Wallpaper,
+    [switch]$Portrait,
     [switch]$OverlayOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -13,14 +14,25 @@ $options = @(
     '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
     "/out:$bin\Overlay.exe"
 )
+if ($Portrait -and -not $Wallpaper) { throw 'Specify -Wallpaper with the matching portrait PNG.' }
 if ($Wallpaper) {
     $file = Get-Item -LiteralPath $Wallpaper -ErrorAction Stop
     if ($file.PSIsContainer -or $file.Extension -ne '.png' -or $file.FullName.Contains(',')) {
         throw 'Specify a PNG image with no commas in the path.'
     }
+    if ($Portrait) {
+        Add-Type -AssemblyName System.Drawing
+        $picture = [System.Drawing.Image]::FromFile($file.FullName)
+        try {
+            if ($picture.Width -ne 1586 -or $picture.Height -ne 992) {
+                throw 'The portrait animation requires the original 1586 x 992 composition.'
+            }
+        } finally { $picture.Dispose() }
+        $options += '/define:PORTRAIT'
+    }
     $options += "/resource:$($file.FullName),wallpaper.png"
 }
-& $csc @options (Join-Path $PSScriptRoot 'Overlay.cs')
+& $csc @options (Join-Path $PSScriptRoot 'Overlay.cs') (Join-Path $PSScriptRoot 'Awakening.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Overlay build failed.' }
 Write-Host "Built $bin\Overlay.exe"
 if ($OverlayOnly) { return }

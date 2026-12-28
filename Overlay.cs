@@ -21,7 +21,13 @@ internal static class Win {
     internal struct Rect { public int left,top,right,bottom; }
     [StructLayout(LayoutKind.Sequential, Pack=1)]
     internal struct Blend { public byte op, flags, alpha, format; }
+    [StructLayout(LayoutKind.Sequential, Size=40)]
+    internal struct BitmapInfoHeader {
+        public int size, width, height;
+        public short planes, bits;
+    }
     [DllImport("user32.dll")] internal static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern bool SystemParametersInfo(uint action,uint param,out int enabled,uint flags);
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] internal static extern bool RegisterHotKey(IntPtr hwnd,int id,uint modifiers,uint key);
     [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr hwnd,int id);
@@ -39,6 +45,7 @@ internal static class Win {
     [DllImport("dwmapi.dll",EntryPoint="DwmGetWindowAttribute")] internal static extern int GetBounds(IntPtr h,int key,out Rect rect,int size);
     [DllImport("user32.dll",SetLastError=true)] internal static extern bool UpdateLayeredWindow(IntPtr h,IntPtr dc,ref Point dst,ref Size size,IntPtr src,ref Point zero,uint color,ref Blend blend,uint flags);
     [DllImport("gdi32.dll")] internal static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll",SetLastError=true)] internal static extern IntPtr CreateDIBSection(IntPtr dc,ref BitmapInfoHeader info,uint usage,out IntPtr pixels,IntPtr section,uint offset);
     [DllImport("gdi32.dll")] internal static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
     [DllImport("gdi32.dll")] internal static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32.dll")] internal static extern bool DeleteObject(IntPtr obj);
@@ -48,6 +55,15 @@ internal static class Win {
 internal sealed class PictureLayer : NativeWindow, IDisposable {
     public Action OnRead;
     readonly Bitmap art;
+    public Bitmap Artwork { get { return art; } }
+    int[] ramp, protection, fade;
+    bool darkTone;
+    int drawWidth;
+    byte[] row;
+    IntPtr dc, dib, previous, bits;
+    Bitmap cachedFrame;
+    Rectangle lastPatch;
+    internal Bitmap PatchPixels { get; private set; }
     static Bitmap LoadArtwork() {
         using(Stream data=Assembly.GetExecutingAssembly().GetManifestResourceStream("wallpaper.png")) {
             if(data!=null) {
@@ -90,52 +106,66 @@ internal sealed class PictureLayer : NativeWindow, IDisposable {
         if (m.Msg==0x21) {m.Result=new IntPtr(3); return;}  // MA_NOACTIVATE
         base.WndProc(ref m);
     }
-    public void Dispose() { DestroyHandle(); art.Dispose(); }
+    public void Dispose() { ReleaseSurface(); DestroyHandle(); art.Dispose(); }
     static double Smooth(double t) {
         t=Math.Max(0,Math.Min(1,t));
         return t*t*(3-2*t);
     }
     // 淡化正文和底部编辑框内的图案，靠近外侧时平滑恢复。只按窗口大小和 DPI 计算。
     public Bitmap Paint(int windowWidth,int height,bool dark,int dpi,int reading) {
+        ReleaseSurface();
         int width=Math.Min(windowWidth,(int)Math.Round(height*1.32));
         Bitmap image=new Bitmap(width,height,PixelFormat.Format32bppPArgb);
-        int drawWidth=(int)Math.Round(height*art.Width/(double)art.Height);
-        using (Graphics g=Graphics.FromImage(image)) {
+        drawWidth=(int)Math.Round(height*(double)art.Width/art.Height);
+        darkTone=dark;
+        ramp=new int[width]; protection=new int[width]; fade=new int[height];
+        row=new byte[width*4];
+        double scale=Math.Max(1,dpi/96.0);
+        // 对话正文宽约 48rem，左栏约 296 个逻辑像素。小窗口优先保证正文易读。
+        double gutter=Math.Max(0,(windowWidth-(768+296)*scale)*0.5);
+        double edge=Math.Max(0,gutter-50*scale);
+        double feather=Math.Max(68*scale,Math.Min(0.11*height,112*scale));
+        double body=reading==2?0.105:0.25, input=reading==2?0.035:0.10;
+        double inputHeight=Math.Min(142*scale,height*0.24);
+        double transition=Math.Min(78*scale,height*0.125);
+        for(int x=0;x<width;x++) {
+            ramp[x]=(int)(256*Smooth(x/(width*0.25)));
+            if(reading!=0) protection[x]=(int)Math.Round(ramp[x]*Smooth((width-x-edge)/feather));
+        }
+        for(int y=0;y<height;y++) {
+            double bottom=Smooth((y-height+inputHeight+transition)/transition);
+            fade[y]=(int)Math.Round(256*(1-body+(body-input)*bottom));
+        }
+        Draw(image,art,new Rectangle(width-drawWidth,0,drawWidth,height),new RectangleF(0,0,art.Width,art.Height));
+        Tint(image,Point.Empty);
+        return image;
+    }
+    static void Draw(Bitmap image,Bitmap source,Rectangle dest,RectangleF crop) {
+        using(Graphics g=Graphics.FromImage(image)) {
             g.CompositingMode=CompositingMode.SourceCopy;
             g.InterpolationMode=InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode=PixelOffsetMode.HighQuality;
             using (ImageAttributes edges=new ImageAttributes()) {
                 edges.SetWrapMode(WrapMode.TileFlipXY);
-                g.DrawImage(art,new Rectangle(width-drawWidth,0,drawWidth,height),0,0,art.Width,art.Height,GraphicsUnit.Pixel,edges);
+                g.DrawImage(source,dest,crop.X,crop.Y,crop.Width,crop.Height,GraphicsUnit.Pixel,edges);
             }
         }
+    }
+    // 局部帧也按整幅画的坐标套用同一份正文和输入区保护曲线。
+    void Tint(Bitmap image,Point offset) {
+        int width=image.Width,height=image.Height;
         BitmapData pixels=image.LockBits(new Rectangle(0,0,width,height),ImageLockMode.ReadWrite,PixelFormat.Format32bppPArgb);
         try {
-            int len=pixels.Stride*height;
-            byte[] data=new byte[len];
-            Marshal.Copy(pixels.Scan0,data,0,len);
-            int[] ramp=new int[width], protection=new int[width];
-            double scale=Math.Max(1,dpi/96.0);
-            // 对话正文宽约 48rem，左栏约 296 个逻辑像素。小窗口优先保证正文易读。
-            double gutter=Math.Max(0,(windowWidth-(768+296)*scale)*0.5);
-            double edge=Math.Max(0,gutter-50*scale);
-            double feather=Math.Max(68*scale,Math.Min(0.11*height,112*scale));
-            double body=reading==2?0.105:0.25, input=reading==2?0.035:0.10;
-            double inputHeight=Math.Min(142*scale,height*0.24);
-            double transition=Math.Min(78*scale,height*0.125);
-            for(int x=0;x<width;x++) {
-                ramp[x]=(int)(256*Smooth(x/(width*0.25)));
-                if(reading!=0) protection[x]=(int)Math.Round(ramp[x]*Smooth((width-x-edge)/feather));
-            }
+            byte[] data=row;
             for(int y=0;y<height;y++) {
-                int p=y*pixels.Stride;
-                double bottom=Smooth((y-height+inputHeight+transition)/transition);
-                int fade=(int)Math.Round(256*(1-body+(body-input)*bottom));
-                for(int x=0;x<width;x++,p+=4) {
+                IntPtr line=IntPtr.Add(pixels.Scan0,y*pixels.Stride);
+                Marshal.Copy(line,data,0,width*4);
+                int dim=fade[y+offset.Y];
+                for(int x=offset.X,p=0;x<offset.X+width;x++,p+=4) {
                     int b=data[p],g=data[p+1],r=data[p+2];
-                    int low=Math.Min(b,Math.Min(g,r)),f=ramp[x]-((protection[x]*fade+128)>>8);
+                    int low=Math.Min(b,Math.Min(g,r)),f=ramp[x]-((protection[x]*dim+128)>>8);
                     int a=(255-low)*f/256;
-                    if(!dark) {
+                    if(!darkTone) {
                         data[p]=(byte)((b-low)*f/256);
                         data[p+1]=(byte)((g-low)*f/256);
                         data[p+2]=(byte)((r-low)*f/256);
@@ -148,23 +178,75 @@ internal sealed class PictureLayer : NativeWindow, IDisposable {
                         data[p+3]=(byte)glow;
                     }
                 }
+                Marshal.Copy(data,0,line,width*4);
             }
-            Marshal.Copy(data,0,pixels.Scan0,len);
         } finally {image.UnlockBits(pixels);}
-        return image;
     }
-    public void Update(Bitmap frame,Point dst,byte opacity) {
-        IntPtr dc=Win.CreateCompatibleDC(IntPtr.Zero);
-        IntPtr hBmp=frame.GetHbitmap(Color.FromArgb(0)),before=Win.SelectObject(dc,hBmp);
-        try {
-            var blend=new Win.Blend {alpha=opacity,format=1};
-            Size s=frame.Size;
-            Point zero=Point.Empty;
-            if(!Win.UpdateLayeredWindow(Handle,IntPtr.Zero,ref dst,ref s,dc,ref zero,0,ref blend,2))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-        } finally {
-            Win.SelectObject(dc,before); Win.DeleteObject(hBmp); Win.DeleteDC(dc);
+    // 保留滤波器所需的原图边距。先取整并裁切目标区域，再反推浮点采样范围，
+    // 避免非整数 DPI 下表情与原图错开半个像素。
+    internal Rectangle RenderPatch(Bitmap patch,Rectangle sourceRect) {
+        if(patch.Size!=sourceRect.Size || sourceRect.Left<0 || sourceRect.Top<0 ||
+           sourceRect.Left>art.Width-patch.Width || sourceRect.Top>art.Height-patch.Height)
+            throw new ArgumentException("动画区域超出原图。");
+        int w=ramp.Length,h=fade.Length,left=w-drawWidth;
+        if(drawWidth<=0) return Rectangle.Empty;
+        double sx=(double)drawWidth/art.Width,sy=(double)h/art.Height;
+        double px=2*Math.Max(1,sx),py=2*Math.Max(1,sy);
+        Rectangle dst=Rectangle.FromLTRB(
+            Math.Max(0,sourceRect.Left==0?left:left+(int)Math.Ceiling(sourceRect.Left*sx+px)),
+            sourceRect.Top==0?0:(int)Math.Ceiling(sourceRect.Top*sy+py),
+            sourceRect.Right==art.Width?w:left+(int)Math.Floor(sourceRect.Right*sx-px),
+            sourceRect.Bottom==art.Height?h:(int)Math.Floor(sourceRect.Bottom*sy-py));
+        if(dst.Width<=0 || dst.Height<=0) return Rectangle.Empty;
+        if(PatchPixels==null || PatchPixels.Size!=dst.Size) {
+            if(PatchPixels!=null) PatchPixels.Dispose();
+            PatchPixels=new Bitmap(dst.Width,dst.Height,PixelFormat.Format32bppPArgb);
         }
+        var crop=new RectangleF((float)((dst.X-left)/sx-sourceRect.X),(float)(dst.Y/sy-sourceRect.Y),
+                                (float)(dst.Width/sx),(float)(dst.Height/sy));
+        Draw(PatchPixels,patch,new Rectangle(Point.Empty,dst.Size),crop);
+        Tint(PatchPixels,dst.Location);
+        return dst;
+    }
+    public void ReleaseSurface() {
+        if(previous!=IntPtr.Zero) Win.SelectObject(dc,previous);
+        if(dib!=IntPtr.Zero) Win.DeleteObject(dib);
+        if(dc!=IntPtr.Zero) Win.DeleteDC(dc);
+        dc=dib=bits=previous=IntPtr.Zero;
+        cachedFrame=null;
+        lastPatch=Rectangle.Empty;
+        if(PatchPixels!=null) { PatchPixels.Dispose(); PatchPixels=null; }
+    }
+    // 让 GDI+ 直接将预乘 BGRA 写到自顶向下的 DIB，无需每帧转换整张 HBITMAP。
+    void CopyToSurface(Bitmap source,Rectangle crop,Point dst) {
+        if(!new Rectangle(Point.Empty,cachedFrame.Size).Contains(new Rectangle(dst,crop.Size)))
+            throw new ArgumentException("动画区域超出窗口。");
+        int stride=cachedFrame.Width*4;
+        var target=new BitmapData { Scan0=IntPtr.Add(bits,dst.Y*stride+dst.X*4), Stride=stride };
+        source.LockBits(crop,ImageLockMode.ReadOnly|ImageLockMode.UserInputBuffer,PixelFormat.Format32bppPArgb,target);
+        source.UnlockBits(target);
+    }
+    public void Update(Bitmap frame,Point dst,byte opacity,Bitmap patch,Rectangle sourceRect) {
+        Size size=frame.Size;
+        if(frame!=cachedFrame) {
+            ReleaseSurface();
+            dc=Win.CreateCompatibleDC(IntPtr.Zero);
+            var info=new Win.BitmapInfoHeader {size=40,width=size.Width,height=-size.Height,planes=1,bits=32};
+            dib=Win.CreateDIBSection(dc,ref info,0,out bits,IntPtr.Zero,0);
+            if(dc==IntPtr.Zero || dib==IntPtr.Zero || (previous=Win.SelectObject(dc,dib))==IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            cachedFrame=frame;
+            CopyToSurface(frame,new Rectangle(Point.Empty,size),Point.Empty);
+        }
+        Rectangle area=patch==null?Rectangle.Empty:RenderPatch(patch,sourceRect);
+        if(!lastPatch.IsEmpty && lastPatch!=area) CopyToSurface(frame,lastPatch,lastPatch.Location);
+        if(!area.IsEmpty) CopyToSurface(PatchPixels,new Rectangle(Point.Empty,area.Size),area.Location);
+        lastPatch=area;
+        var blend=new Win.Blend {alpha=opacity,format=1};
+        Point zero=Point.Empty;
+        if(!Win.UpdateLayeredWindow(Handle,IntPtr.Zero,ref dst,ref size,dc,ref zero,0,ref blend,2))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(patch==null && PatchPixels!=null) ReleaseSurface();
     }
 }
 
@@ -173,7 +255,10 @@ internal sealed class Wallpaper : ApplicationContext {
     readonly NotifyIcon tray=new NotifyIcon();
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
-    readonly EventWaitHandle stop;
+    readonly EventWaitHandle stop, replay;
+    readonly Stopwatch elapsed=new Stopwatch();
+    bool firstView, requested;
+    Awakening portrait;
     readonly Icon icon;
     readonly ToolStripMenuItem pause;
     readonly List<ToolStripMenuItem> levels=new List<ToolStripMenuItem>();
@@ -223,14 +308,15 @@ internal sealed class Wallpaper : ApplicationContext {
             ExitThread();
         } catch(Exception e) { Notify("恢复未完成。"+e.Message); }
     }
-    public Wallpaper(EventWaitHandle signal) {
-        stop=signal;
+    public Wallpaper(EventWaitHandle signal,EventWaitHandle replaySignal) {
+        stop=signal; replay=replaySignal;
         icon=MakeIcon();
         tray.Icon=icon;
         tray.Text="Codex 阅读助手 · 双击切换背景，右键切换主题或恢复";
         pause=new ToolStripMenuItem("显示窗口背景",null,delegate { Toggle(); });
         pause.Checked=true;
         menu.Items.Add(pause);
+        menu.Items.Add("重播启动动画",null,delegate { requested=true; });
         var themeSwitch=new ToolStripMenuItem("Markdown 高对比主题");
         themeSwitch.Click+=delegate {
             try {
@@ -300,7 +386,47 @@ internal sealed class Wallpaper : ApplicationContext {
         }
     }
     void Toggle() {paused=!paused; pause.Checked=!paused; if(paused)HideLayer();}
-    void HideLayer() { if(shown) { Win.ShowWindow(layer.Handle,0); shown=false; } }
+    void EndAnimation() {
+        elapsed.Reset();
+        if(portrait!=null) {portrait.Dispose();portrait=null;}
+        timer.Interval=70;
+        dirty=true;
+    }
+    void HideLayer() {
+        if(shown) { Win.ShowWindow(layer.Handle,0); shown=false; }
+        if(elapsed.IsRunning) {EndAnimation();layer.ReleaseSurface();}
+    }
+    void Present(Point pt) {
+        if(firstView || requested) {
+            if(elapsed.IsRunning) EndAnimation();
+            int enabled;
+            // SPI_GETCLIENTAREAANIMATION: skip automatic motion for reduced motion.
+            if(requested || !Win.SystemParametersInfo(0x1042,0,out enabled,0) || enabled!=0) {
+#if PORTRAIT
+                if(layer.Artwork.Size==new Size(1586,992)) portrait=new Awakening(layer.Artwork);
+#endif
+                timer.Interval=15;
+                elapsed.Restart();
+            }
+            firstView=requested=false;
+        }
+        byte opacity=alphas[strength];
+        Bitmap patch=null;
+        if(elapsed.IsRunning) {
+            double ms=elapsed.Elapsed.TotalMilliseconds;
+            if(ms>=(portrait==null?Entrance.FadeMs:Entrance.PortraitMs)) EndAnimation();
+            else {
+                opacity=Entrance.Alpha(opacity,ms);
+                if(portrait!=null) patch=portrait.Draw(ms);
+                dirty=true;
+            }
+        }
+        if(!dirty) return;
+        layer.Update(frame,pt,opacity,patch,Awakening.Region);
+        if(!elapsed.IsRunning) layer.ReleaseSurface();
+        lastPoint=pt;
+        dirty=false;
+    }
     // 仅匹配 Windows 商店版 OpenAI.Codex 包中的桌面主窗口。
     void FindApp() {
         foreach(string name in new string[]{"ChatGPT","Codex"}) {
@@ -316,7 +442,7 @@ internal sealed class Wallpaper : ApplicationContext {
                         string path=process.MainModule.FileName;
                         if(path.IndexOf(@"\WindowsApps\OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)<0 ||
                            !path.EndsWith(@"\app\"+name+".exe",StringComparison.OrdinalIgnoreCase)) continue;
-                        target=h; targetPid=process.Id; return;
+                        target=h; targetPid=process.Id; firstView=true; return;
                     } catch(InvalidOperationException) {} catch(Win32Exception) {}
                 }
             } finally {foreach(Process p in all) p.Dispose();}
@@ -324,6 +450,7 @@ internal sealed class Wallpaper : ApplicationContext {
     }
     void Tick() {
         if(stop.WaitOne(0)) {Restore();return;}
+        if(replay.WaitOne(0)) requested=true;
         int pid;
         if(target==IntPtr.Zero || !Win.IsWindow(target) || Win.GetWindowThreadProcessId(target,out pid)==0 || pid!=targetPid) {
             HideLayer(); SetShortcut(false);target=IntPtr.Zero;
@@ -347,7 +474,7 @@ internal sealed class Wallpaper : ApplicationContext {
         bool dark=mode==2 || (mode==0 && Win.DwmGetWindowAttribute(target,20,out theme,4)==0 && theme!=0);
         int dpi=(int)Win.GetDpiForWindow(target);
         if(size!=pending) {pending=size;changed=DateTime.UtcNow;}
-        if(size!=lastSize && frame!=null && (DateTime.UtcNow-changed).TotalMilliseconds<130) {HideLayer();return;}
+        if(size!=lastSize && (frame!=null || firstView) && (DateTime.UtcNow-changed).TotalMilliseconds<130) {HideLayer();return;}
         if(frame==null || size!=lastSize || previousDark!=dark || previousReading!=reading || previousDpi!=dpi) {
             if(frame!=null)frame.Dispose();
             frame=layer.Paint(size.Width,size.Height,dark,dpi,reading);
@@ -355,7 +482,8 @@ internal sealed class Wallpaper : ApplicationContext {
             lastSize=size; previousDark=dark;dirty=true;
         }
         Point pt=new Point(r.right-frame.Width,r.top);
-        if(dirty) { layer.Update(frame,pt,alphas[strength]); lastPoint=pt;dirty=false; }
+        if(Win.GetForegroundWindow()!=target) {HideLayer();return;}
+        Present(pt);
         if(Win.GetForegroundWindow()!=target) {HideLayer();return;}
         IntPtr above=Win.GetWindow(target,3); // GW_HWNDPREV
         if(!shown || above!=layer.Handle || pt!=lastPoint) {
@@ -370,6 +498,7 @@ internal sealed class Wallpaper : ApplicationContext {
         if(disposing) {
             timer.Stop(); timer.Dispose(); tray.Visible=false;
             tray.Dispose(); menu.Dispose(); icon.Dispose();
+            if(portrait!=null)portrait.Dispose();
             if(frame!=null)frame.Dispose();
             SetShortcut(false);layer.Dispose();
         }
@@ -379,12 +508,18 @@ internal sealed class Wallpaper : ApplicationContext {
     static void Main(string[] args) {
         Win.SetProcessDpiAwarenessContext(new IntPtr(-4));
         bool first;
-        using (var stop=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\CodexReadingOverlay_v1",out first)) {
-            if(!first) {if(args.Length==0 || args[0]=="--restore")stop.Set();return;}
+        const string instance=@"Local\CodexReadingOverlay_v1";
+        using (var stop=new EventWaitHandle(false,EventResetMode.AutoReset,instance,out first))
+        using (var replay=new EventWaitHandle(false,EventResetMode.AutoReset,instance+"_Replay")) {
+            if(!first) {
+                if(args.Length==0 || args[0]=="--restore") stop.Set();
+                else if(args[0]=="--startup") replay.Set();
+                return;
+            }
             if(args.Length>0 && args[0]=="--restore") {ReadingTheme.Set(false);if(LaunchPreference.Enabled)LaunchPreference.Set(false);return;}
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (Wallpaper app=new Wallpaper(stop)) Application.Run(app);
+            using (Wallpaper app=new Wallpaper(stop,replay)) Application.Run(app);
         }
     }
 }
