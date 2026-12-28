@@ -37,7 +37,7 @@ internal sealed class Awakening : IDisposable {
     static int Index(int x,int y) {return (y-Region.Y)*Region.Width+x-Region.X;}
     static double Ease(double t) {return Entrance.Ease(t);}
     static double Bell(double t) {return Math.Exp(-t*t);}
-    static int Mix(int a,int b,double t) {
+    internal static int Mix(int a,int b,double t) {
         if(t<=0) return a | unchecked((int)0xff000000);
         if(t>=1) return b | unchecked((int)0xff000000);
         int k=(int)(256*t+0.5), j=256-k;
@@ -222,7 +222,7 @@ internal sealed class Awakening : IDisposable {
         }
     }
 
-    static void Light(Graphics g,float x,float y,float rx,float ry,int rgb,double intensity) {
+    internal static void Light(Graphics g,float x,float y,float rx,float ry,int rgb,double intensity) {
         if(intensity<0.005) return;
         using(var path=new GraphicsPath()) {
             path.AddEllipse(x-rx,y-ry,2*rx,2*ry);
@@ -233,7 +233,7 @@ internal sealed class Awakening : IDisposable {
             }
         }
     }
-    static void Glint(Graphics g,float x,float y,float size,double power) {
+    internal static void Glint(Graphics g,float x,float y,float size,double power) {
         if(power<0.01) return;
         Light(g,x,y,2*size,2*size,0xfff7ff,power*0.64);
         float h=(float)(size*Math.Sqrt(power)), w=h*0.72f, r=h*0.12f;

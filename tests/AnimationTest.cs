@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 internal static class AnimationTest {
@@ -27,6 +28,7 @@ internal static class AnimationTest {
                 g.FillEllipse(Brushes.Purple,1370,340,80,60);
                 g.DrawLine(Pens.Red,1536,618,1585,614);
             }
+            byte[] before=Pixels(art);
             using(var animation=new Awakening(art)) {
                 Rectangle r=Awakening.Region;
                 int x=1410-r.X,y=370-r.Y;
@@ -36,33 +38,45 @@ internal static class AnimationTest {
                 Check(animation.Draw(Entrance.PortraitMs-1).GetPixel(x,y).ToArgb()==Color.Purple.ToArgb(),"iris not restored");
                 Check(animation.Draw(Entrance.PortraitMs)==null,"animation did not settle");
             }
+            Check(Prologue.Opacity(Prologue.DurationMs/2.0)==255,"splash mid-point opacity");
+            Check(Prologue.Opacity(Prologue.DurationMs)==0,"splash did not fade out");
+            Scene(art,new Size(1600,900));
+            Scene(art,new Size(520,760));
+            Check(before.SequenceEqual(Pixels(art)),"original artwork changed");
         }
     }
-    static void Layer(PictureLayer layer,int width,int height,int dpi,bool dark,int reading) {
-        var region=new Rectangle(layer.Artwork.Width-500,270,500,400);
-        using(var patch=new Bitmap(region.Width,region.Height))
-        using(var frame=layer.Paint(width,height,dark,dpi,reading)) {
-            using(var g=Graphics.FromImage(patch)) g.Clear(Color.Black);
-            byte[] before=Pixels(frame);
-            Rectangle dst=layer.RenderPatch(patch,region);
-            Check(dst.Right==frame.Width && dst.Width>0 && dst.Height>0,"right alignment");
-            if(width==400) Check(dst.Left==0,"narrow crop");
-            Color edge=layer.PatchPixels.GetPixel(dst.Width-1,dst.Height/2);
-            Check(edge.A==(dark?126:255),"light/dark tint");
-            // This native layer stays hidden. Exercise the same path as the tray app.
-            layer.Update(frame,Point.Empty,207,patch,region);
-            layer.Update(frame,Point.Empty,207,null,Rectangle.Empty);
-            Check(layer.PatchPixels==null && before.SequenceEqual(Pixels(frame)),"static frame changed");
+    static void Scene(Bitmap art,Size size) {
+        using(var scene=new Prologue(art,size)) {
+            foreach(double ms in new[]{0.0,Prologue.DurationMs/2.0,Prologue.DurationMs-1.0}) {
+                Bitmap frame=scene.Draw(ms);
+                Check(frame.Size==size,"wrong splash size "+size);
+                byte[] pixels=Pixels(frame);
+                // Fading is applied by the window, not multiplied into the image.
+                for(int i=3;i<pixels.Length;i+=4)
+                    if(pixels[i]!=255) throw new InvalidOperationException("transparent splash pixel at "+ms+" ms");
+            }
+        }
+    }
+    static void Layer() {
+        // Inspect our own hidden layer's DIB. A renderer can reuse the same Bitmap every frame.
+        var bits=typeof(WindowLayer).GetField("bits",BindingFlags.NonPublic|BindingFlags.Instance);
+        using(var layer=new WindowLayer("AnimationTest",true))
+        using(var frame=new Bitmap(80,60,PixelFormat.Format32bppPArgb)) {
+            foreach(Color color in new[]{Color.Blue,Color.Gold}) {
+                frame.SetPixel(0,0,color);
+                layer.Update(frame,Point.Empty,255);
+                IntPtr data=(IntPtr)bits.GetValue(layer);
+                Check(data!=IntPtr.Zero && Marshal.ReadInt32(data)==color.ToArgb(),"stale DIB pixels");
+            }
+            layer.ReleaseSurface();
+            Check((IntPtr)bits.GetValue(layer)==IntPtr.Zero,"DIB not released");
         }
     }
     [STAThread]
     static int Main() {
         try {
             Portrait();
-            using(var layer=new PictureLayer()) {
-                Layer(layer,1681,898,120,false,1);
-                Layer(layer,400,1200,144,true,2);
-            }
+            Layer();
             return 0;
         } catch(Exception e) { Console.Error.WriteLine(e.Message); return 1; }
     }

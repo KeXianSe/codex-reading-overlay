@@ -2,6 +2,7 @@
 param(
     [string]$Wallpaper,
     [switch]$Portrait,
+    [string]$Face,
     [switch]$OverlayOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,7 @@ $options = @(
     "/out:$bin\Overlay.exe"
 )
 if ($Portrait -and -not $Wallpaper) { throw 'Specify -Wallpaper with the matching portrait PNG.' }
+if ($Face -and -not $Portrait) { throw 'Use -Face with -Portrait and -Wallpaper.' }
 if ($Wallpaper) {
     $file = Get-Item -LiteralPath $Wallpaper -ErrorAction Stop
     if ($file.PSIsContainer -or $file.Extension -ne '.png' -or $file.FullName.Contains(',')) {
@@ -29,10 +31,24 @@ if ($Wallpaper) {
             }
         } finally { $picture.Dispose() }
         $options += '/define:PORTRAIT'
+        if ($Face) {
+            $front = Get-Item -LiteralPath $Face -ErrorAction Stop
+            if ($front.PSIsContainer -or $front.Extension -ne '.png' -or $front.FullName.Contains(',')) {
+                throw 'Specify the matching full-face PNG with no commas in its path.'
+            }
+            $picture = [System.Drawing.Image]::FromFile($front.FullName)
+            try {
+                if ($picture.Width -ne 1672 -or $picture.Height -ne 941) {
+                    throw 'The front view requires the 1672 x 941 portrait composition.'
+                }
+            } finally { $picture.Dispose() }
+            $options += "/resource:$($front.FullName),portrait.png"
+        }
     }
     $options += "/resource:$($file.FullName),wallpaper.png"
 }
-& $csc @options (Join-Path $PSScriptRoot 'Overlay.cs') (Join-Path $PSScriptRoot 'Awakening.cs')
+$sources = 'Overlay.cs','Awakening.cs','Portrait.cs','Flight.cs','Prologue.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+& $csc @options @sources
 if ($LASTEXITCODE -ne 0) { throw 'Overlay build failed.' }
 Write-Host "Built $bin\Overlay.exe"
 if ($OverlayOnly) { return }

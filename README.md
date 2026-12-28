@@ -1,5 +1,9 @@
 # Codex Reading Overlay
 
+[![白发紫瞳龙娘在浅紫线稿中睁眼微笑，镜头回到原壁纸](docs/awakening.webp)](docs/awakening.mp4)
+
+[观看完整启动动画 · 1080p / 60 fps](docs/awakening.mp4)　·　[下载 MP4](https://raw.githubusercontent.com/KeXianSe/codex-reading-overlay/main/docs/awakening.mp4)
+
 Windows 上的非官方 Codex 阅读工具。复制一段含表格、公式和代码的回答，按 **Ctrl + Alt + M**，在独立窗口里查看排版，也可以切回原文。阅读器可以单独运行，无需启动背景工具或登录 Codex。
 
 另一个组件在 Codex 窗口前景叠加可穿透鼠标的背景。它根据窗口尺寸和 DPI 估算正文、输入框的位置，分别降低这两个区域的背景强度。切换到其他应用时，叠加层会隐藏。
@@ -43,13 +47,15 @@ print(mean([4, 6]))
 
 第一次在前台显示背景时播放一次。重新启动 Codex 后会再播放，日常切换窗口不会触发。Windows 关闭动画效果时会跳过自动播放。要手动重看，右键托盘星形图标，选择「重播启动动画」并切回 Codex。程序已运行时执行 `.\bin\Overlay.exe --startup` 也可重播。
 
-默认背景和普通自定义壁纸使用 440 毫秒的淡入。白发紫瞳插画另有一套约 2.2 秒的表情动画，龙娘闭眼入场，睁眼时瞳孔映出高光，随后微笑，最后停在原画。已有对应原图时可以这样构建。
+默认背景和普通自定义壁纸使用 440 毫秒的淡入。演示中的龙娘片头约 7.8 秒，铺满当前 Codex 窗口。闭眼的浅紫线稿渐渐显色，龙娘睁开紫瞳，微笑时蝴蝶飞向左上角，最后镜头推近，回到原来的半脸壁纸。**单击画面或按 Esc 可直接跳过**。Esc 被其他应用占用时请单击画面。
+
+演示视频由程序渲染，结尾用白底展示实际壁纸的透明效果。视频不含录屏、聊天记录和音频。仓库提供片头代码与演示，构建这套动画需自备对应的插画。完整构图和半脸壁纸分别嵌入 EXE，运行时无需读取视频或联网。
 
 ```powershell
-.\build.ps1 -OverlayOnly -Portrait -Wallpaper '.\Codex-白发紫瞳.png'
+.\build.ps1 -OverlayOnly -Portrait -Wallpaper '.\Codex-白发紫瞳.png' -Face '.\Codex-龙娘正脸.png'
 ```
 
-`-Portrait` 的眼睑、唇线和耳坠坐标适配 1586 × 992 的原始构图，画面右侧仅露出半张脸。仓库不含个人插画。换用其他图片时请省略此参数，即使图片的尺寸相同。
+`-Portrait` 对应 1586 × 992 的半脸壁纸。可选的 `-Face` 对应 1672 × 941 的正脸插画，省略它时用半脸构图播放片头。眼睑、唇线和耳坠坐标依赖具体构图。其他 PNG 请只传 `-Wallpaper`。
 
 ## 本机数据和恢复
 
@@ -69,17 +75,17 @@ print(mean([4, 6]))
 | --- | --- |
 | [主题设置](tests/ThemeTest.cs) | 对 LF 与 CRLF 两种文本反复应用并撤销，检查自定义设置、用户修改和标记外字段能否保留。 |
 | [背景淡化](tests/ContrastTest.cs) | 用 4 组窗口尺寸与 DPI、深浅两种配色和 3 档浓度生成 24 幅内存位图，比较正文和输入区的平均透明通道值。 |
-| [启动动画](tests/AnimationTest.cs) | 用合成的眼睛和唇线检查睁眼和微笑时机，在隐藏窗口中验证不同 DPI 的局部绘制、窄窗裁切和静态帧恢复。 |
+| [启动动画](tests/AnimationTest.cs) | 检查睁眼和微笑时机、横竖窗口画面、原图保护、重复刷新和窗口资源释放。 |
 | [阅读器](viewer/Viewer.cs) | 用内置样本检查表格、公式、代码高亮、原文切换、字号和超长文本回退。自测不读取真实剪贴板。 |
 
 位图测试衡量背景强度变化，无法代替真实屏幕上的可读性评估。主题测试只处理内存中的配置样本。客户端窗口类名、安装路径或布局变化都可能影响背景定位。
 
 ## 实现
 
-- [Overlay.cs](Overlay.cs) 使用 WinForms 托盘菜单和 Win32 分层窗口。窗口移动时复用静态图，尺寸、DPI、明暗模式或对话区浓度变化时才重绘整幅背景。播放时复用位图缓冲区，结束后恢复静态图并释放动画资源。
-- [Awakening.cs](Awakening.cs) 以实际经过的时间计算眼睑、睫毛、嘴角和高光的位置。动画仅重绘面部和耳坠所在的区域，使用与静态背景相同的正文淡化规则。
+- [Overlay.cs](Overlay.cs) 使用 WinForms 托盘菜单和 Win32 分层窗口。片头单独覆盖在静态壁纸上，失焦、跳过或播放完毕时会销毁临时图层，释放临时注册的 Esc。日常壁纸仍可穿透鼠标。
+- [Prologue.cs](Prologue.cs) 根据实际经过的时间控制镜头、标题和转场。[Portrait.cs](Portrait.cs) 与 [Awakening.cs](Awakening.cs) 按原画坐标绘制眼睑、睫毛、嘴角和高光。[Flight.cs](Flight.cs) 绘制蝴蝶、星尘和光羽。
 - [Viewer.cs](viewer/Viewer.cs) 在独立的 WebView2 窗口中提供本机静态资源，限制页面导航、外部请求、下载和权限申请。
 - [reader.js](viewer/reader.js) 组合 markdown-it、KaTeX、highlight.js 和 DOMPurify。超过 60 万个 UTF-16 代码单元的文本直接显示原文，超过 6 万个代码单元的代码块跳过高亮。
 - [assets/build.cjs](assets/build.cjs) 打包阅读器依赖、字体和许可文件，并检查公式渲染、语法高亮和 HTML 转义。
 
-本项目为个人开发的桌面辅助工具，与 OpenAI 无隶属关系。仓库仅包含源码、测试与构建配置。
+本项目为个人开发的桌面辅助工具，与 OpenAI 无隶属关系。

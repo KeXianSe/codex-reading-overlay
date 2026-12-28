@@ -16,6 +16,7 @@ node_modules/
 *.jpg
 *.jpeg
 *.webp
+!docs/awakening.webp
 *.ico
 *.lnk
 config.toml
